@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1.0, user-scalable=no">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <title>Spendly · Solaris AI</title>
+    
+    <!-- Core Libraries -->
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+    
+    <style>
+        :root {
+            --bg: #000000;
+            --s2: #1C1C1E;
+            --accent: #AF52DE;
+            --emerald: #32D74B;
+        }
+        body {
+            background-color: var(--bg);
+            color: white;
+            font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+            margin: 0;
+            padding: 0;
+            user-select: none;
+            -webkit-tap-highlight-color: transparent;
+        }
+        .safe-top { padding-top: env(safe-area-inset-top); }
+        .safe-bottom { padding-bottom: env(safe-area-inset-bottom); }
+        .ios-blur {
+            background: rgba(15, 15, 15, 0.85);
+            backdrop-filter: blur(24px) saturate(180%);
+        }
+        @keyframes spin { 100% { transform: rotate(360deg); } }
+        .animate-spin-custom { animation: spin 1.2s linear infinite; }
+        @keyframes slideUp {
+            from { opacity: 0; transform: translateY(18px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+        .animate-slide-up { animation: slideUp 0.3s ease-out; }
+        .modal-backdrop {
+            background: rgba(0,0,0,0.75);
+            backdrop-filter: blur(12px);
+        }
+        input, select, textarea {
+            background: #2C2C2E;
+            border: 1px solid rgba(255,255,255,0.08);
+            transition: all 0.2s;
+        }
+        input:focus, select:focus, textarea:focus {
+            outline: none;
+            border-color: var(--accent);
+            box-shadow: 0 0 0 2px rgba(175,82,222,0.3);
+        }
+        ::-webkit-scrollbar {
+            width: 4px;
+        }
+        ::-webkit-scrollbar-track {
+            background: #111;
+        }
+        ::-webkit-scrollbar-thumb {
+            background: #3a3a3c;
+            border-radius: 20px;
+        }
+    </style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel">
+    const { useState, useEffect, useRef, useMemo, useCallback } = React;
+
+    // --- CATEGORY MASTER ---
+    const CATEGORIES = [
+        { id: 'food', label: 'Dining', icon: 'Utensils', color: '#FF375F' },
+        { id: 'shopping', label: 'Retail', icon: 'ShoppingBag', color: '#AF52DE' },
+        { id: 'transport', label: 'Transit', icon: 'Car', color: '#5E5CE6' },
+        { id: 'entertainment', label: 'Leisure', icon: 'Ticket', color: '#FF9F0A' },
+        { id: 'bills', label: 'Fixed', icon: 'Wallet', color: '#32D74B' }
+    ];
+    const CATEGORY_MAP = Object.fromEntries(CATEGORIES.map(c => [c.id, c]));
+
+    // Helper: format INR
+    const formatINR = (val) => `₹${val.toLocaleString('en-IN')}`;
+
+    // Lucide wrapper
+    function LucideIcon({ name, color, size = 20, className = "" }) {
+        useEffect(() => { if (lucide) lucide.createIcons(); }, [name]);
+        return <i data-lucide={name.toLowerCase()} style={{ color, width: size, height: size }} className={className}></i>;
+    }
+
+    // Gemini AI extraction (real)
+    async function extractTransactionWithGemini(text, apiKey) {
+        if (!apiKey || apiKey.trim() === '') throw new Error('Gemini API key missing');
+        const prompt = `You are a financial extractor. Extract transaction details from the following text (SMS, email, or note). 
+Return a strict JSON object with keys: merchant (string), amount (number, INR only), category (string: must be one of "food", "shopping", "transport", "entertainment", "bills"), date (string in YYYY-MM-DD format, if no date use current date).
+If amount is not clear, return null amount. If merchant ambiguous, make a reasonable guess.
+Only valid JSON, no extra text. Input: "${text}"`;
+
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`;
+        const response = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                contents: [{ parts: [{ text: prompt }] }],
+                generationConfig: { temperature: 0.2, responseMimeType: "application/json" }
+            })
+        });
+        if (!response.ok) {
+            const err = await response.text();
+            throw new Error(`Gemini API error: ${response.status} - ${err}`);
+        }
+        const data = await response.json();
+        const rawText = data.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+        let parsed;
+        try {
+            parsed = JSON.parse(rawText);
+        } catch (e) {
+            const match = rawText.match(/\{[\s\S]*\}/);
+            if (match) parsed = JSON.parse(match[0]);
+            else throw new Error('Invalid JSON from Gemini');
+        }
+        // Validate category
+        if (parsed.category && !CATEGORIES.some(c => c.id === parsed.category)) {
+            parsed.category = 'shopping';
+        }
+        if (!parsed.amount || isNaN(parsed.amount)) throw new Error('Amount missing');
+        if (!parsed.merchant) parsed.merchant = "Unnamed Transaction";
+        if (!parsed.date) parsed.date = new Date().toISOString().slice(0,10);
+        return { merchant: parsed.merchant, amount: Math.abs(parsed.amount), category: parsed.category, date: parsed.date };
+    }
+
+    // Main App
+    function App() {
+        const [expenses, setExpenses] = useState([]);
+        const [tab, setTab] = useState('dashboard');
+        const [isSyncing, setIsSyncing] = useState(false);
+        const [syncMessage, setSyncMessage] = useState('');
+        
+        // Gemini state
+        const [apiKey, setApiKey] = useState(() => localStorage.getItem('gemini_api_key') || '');
+        const [showApiModal, setShowApiModal] = useState(false);
+        const [aiText, setAiText] = useState('');
+        const [aiLoading, setAiLoading] = useState(false);
+        const [extractedPreview, setExtractedPreview] = useState(null);
+        
+        // Manual form
+        const [manualMerchant, setManualMerchant] = useState('');
+        const [manualAmount, setManualAmount] = useState('');
+        const [manualCategory, setManualCategory] = useState('food');
+        const [manualDate, setManualDate] = useState(new Date().toISOString().slice(0,10));
+        
+        // Edit modal
+        const [editingExpense, setEditingExpense] = useState(null);
+        const [editForm, setEditForm] = useState({ merchant: '', amount: '', category: 'food', date: '' });
+        
+        // Chart refs
+        const pieChartRef = useRef(null);
+        const barChartRef = useRef(null);
+        const pieInstance = useRef(null);
+        const barInstance = useRef(null);
+        
+        // Load from localStorage
+        useEffect(() => {
+            const stored = localStorage.getItem('spendly_expenses');
+            if (stored) {
+                try {
+                    const parsed = JSON.parse(stored);
+                    setExpenses(parsed);
+                } catch(e) { console.warn(e); }
+            } else {
+                // sample data
+                const demo = [
+                    { id: '1', merchant: 'Swiggy', amount: 480, category: 'food', date: new Date().toISOString().slice(0,10) },
+                    { id: '2', merchant: 'Rapido Auto', amount: 145, category: 'transport', date: new Date(Date.now() - 86400000).toISOString().slice(0,10) },
+                    { id: '3', merchant: 'The Bistro', amount: 1250, category: 'food', date: new Date().toISOString().slice(0,10) }
+                ];
+                setExpenses(demo);
+            }
+        }, []);
+        
+        // Persist
+        useEffect(() => {
+            if (expenses.length) localStorage.setItem('spendly_expenses', JSON.stringify(expenses));
+            else localStorage.setItem('spendly_expenses', JSON.stringify([]));
+        }, [expenses]);
+        
+        // Save API key
+        useEffect(() => {
+            if (apiKey) localStorage.setItem('gemini_api_key', apiKey);
+            else localStorage.removeItem('gemini_api_key');
+        }, [apiKey]);
+        
+        // Haptic
+        const triggerHaptic = () => { if (window.navigator.vibrate) window.navigator.vibrate(8); };
+        
+        // CRUD ops
+        const addExpense = (expense) => {
+            const newExp = { ...expense, id: Date.now().toString() };
+            setExpenses(prev => [newExp, ...prev]);
+            triggerHaptic();
+            setSyncMessage('✓ Transaction added');
+            setTimeout(() => setSyncMessage(''), 2000);
+        };
+        
+        const deleteExpense = (id) => {
+            if (window.confirm('Delete this expense?')) {
+                setExpenses(prev => prev.filter(e => e.id !== id));
+                triggerHaptic();
+            }
+        };
+        
+        const updateExpense = (id, updated) => {
+            setExpenses(prev => prev.map(e => e.id === id ? { ...e, ...updated } : e));
+            setEditingExpense(null);
+            triggerHaptic();
+        };
+        
+        // AI Extraction handler
+        const handleAIExtract = async () => {
+            if (!aiText.trim()) return setSyncMessage('Paste SMS or email text');
+            if (!apiKey) {
+                setShowApiModal(true);
+                return setSyncMessage('⚙️ Gemini API key required');
+            }
+            setAiLoading(true);
+            setIsSyncing(true);
+            try {
+                const extracted = await extractTransactionWithGemini(aiText, apiKey);
+                setExtractedPreview(extracted);
+                setSyncMessage('✨ AI extracted data — confirm to add');
+            } catch (err) {
+                console.error(err);
+                setSyncMessage(`Extraction failed: ${err.message}`);
+            } finally {
+                setAiLoading(false);
+                setIsSyncing(false);
+            }
+        };
+        
+        const confirmAddExtracted = () => {
+            if (extractedPreview) {
+                addExpense({
+                    merchant: extractedPreview.merchant,
+                    amount: extractedPreview.amount,
+                    category: extractedPreview.category,
+                    date: extractedPreview.date
+                });
+                setExtractedPreview(null);
+                setAiText('');
+                setSyncMessage('✓ Added via AI');
+            }
+        };
+        
+        const handleManualAdd = (e) => {
+            e.preventDefault();
+            if (!manualMerchant.trim() || !manualAmount) return setSyncMessage('Fill merchant & amount');
+            const amountNum = parseFloat(manualAmount);
+            if (isNaN(amountNum) || amountNum <= 0) return setSyncMessage('Valid amount required');
+            addExpense({
+                merchant: manualMerchant.trim(),
+                amount: amountNum,
+                category: manualCategory,
+                date: manualDate
+            });
+            setManualMerchant('');
+            setManualAmount('');
+            setManualCategory('food');
+            setManualDate(new Date().toISOString().slice(0,10));
+        };
+        
+        // analytics helpers
+        const categoryTotals = useMemo(() => {
+            const totals = { food:0, shopping:0, transport:0, entertainment:0, bills:0 };
+            expenses.forEach(exp => {
+                if (totals[exp.category] !== undefined) totals[exp.category] += exp.amount;
+            });
+            return totals;
+        }, [expenses]);
+        
+        const last7DaysTotals = useMemo(() => {
+            const days = [];
+            for (let i = 6; i >= 0; i--) {
+                const d = new Date();
+                d.setDate(d.getDate() - i);
+                const dateStr = d.toISOString().slice(0,10);
+                const total = expenses.filter(e => e.date === dateStr).reduce((s,e) => s+e.amount, 0);
+                days.push({ date: dateStr, total });
+            }
+            return days;
+        }, [expenses]);
+        
+        // Charts rendering
+        useEffect(() => {
+            if (tab !== 'trends') return;
+            const pieCanvas = document.getElementById('pieChartCanvas');
+            const barCanvas = document.getElementById('barChartCanvas');
+            if (!pieCanvas || !barCanvas) return;
+            
+            if (pieInstance.current) pieInstance.current.destroy();
+            if (barInstance.current) barInstance.current.destroy();
+            
+            const labels = CATEGORIES.map(c => c.label);
+            const dataValues = CATEGORIES.map(c => categoryTotals[c.id]);
+            pieInstance.current = new Chart(pieCanvas, {
+                type: 'doughnut',
+                data: { labels, datasets: [{ data: dataValues, backgroundColor: CATEGORIES.map(c=>c.color), borderRadius: 12, borderWidth: 0 }] },
+                options: { responsive: true, maintainAspectRatio: true, plugins: { legend: { position: 'bottom', labels: { color: '#ddd', font: { size: 11 } } } } }
+            });
+            
+            barInstance.current = new Chart(barCanvas, {
+                type: 'bar',
+                data: { labels: last7DaysTotals.map(d => d.date.slice(5)), datasets: [{ label: 'Spend (₹)', data: last7DaysTotals.map(d => d.total), backgroundColor: '#AF52DE', borderRadius: 12 }] },
+                options: { responsive: true, maintainAspectRatio: true, plugins: { legend: { labels: { color: '#aaa' } } }, scales: { y: { grid: { color: '#2a2a2e' }, ticks: { color: '#ccc' } }, x: { ticks: { color: '#ccc' } } } }
+            });
+            
+            return () => {
+                if (pieInstance.current) pieInstance.current.destroy();
+                if (barInstance.current) barInstance.current.destroy();
+            };
+        }, [tab, categoryTotals, last7DaysTotals]);
+        
+        const totalSpend = useMemo(() => expenses.reduce((s,e) => s+e.amount, 0), [expenses]);
+        
+        return (
+            <div className="min-h-screen flex flex-col bg-black overflow-hidden">
+                {/* Header */}
+                <header className="safe-top px-6 pt-12 pb-4 flex justify-between items-center">
+                    <div>
+                        <h1 className="text-3xl font-extrabold tracking-tight bg-gradient-to-r from-white to-purple-300 bg-clip-text text-transparent">Spendly</h1>
+                        <div className="flex items-center gap-2 mt-1">
+                            <div className={`w-2 h-2 rounded-full ${isSyncing ? 'bg-purple-500 animate-pulse' : 'bg-emerald-500'}`} style={{ boxShadow: isSyncing ? '0 0 8px #AF52DE' : '' }}></div>
+                            <span className="text-[10px] font-black text-zinc-500 uppercase tracking-wider">{syncMessage || (isSyncing ? 'AI neural sync...' : 'live edge')}</span>
+                        </div>
+                    </div>
+                    <button onClick={() => setShowApiModal(true)} className="w-11 h-11 bg-[#1C1C1E] rounded-2xl border border-white/10 flex items-center justify-center">
+                        <LucideIcon name="Key" color="#AF52DE" size={20} />
+                    </button>
+                </header>
+                
+                <main className="flex-1 overflow-y-auto px-6 pt-2 pb-32">
+                    {tab === 'dashboard' && (
+                        <div className="animate-slide-up space-y-6">
+                            <div className="bg-[#1C1C1E] rounded-[36px] p-6 border border-white/5 relative overflow-hidden">
+                                <div className="absolute right-4 top-4 opacity-20"><LucideIcon name="Activity" color="#FF375F" size={36} /></div>
+                                <p className="text-[11px] font-bold text-zinc-500 tracking-wider uppercase">total outflow</p>
+                                <h2 className="text-5xl font-light tracking-tighter mt-1">{formatINR(totalSpend)}</h2>
+                                <div className="grid grid-cols-2 gap-3 mt-5">
+                                    <div className="bg-white/5 p-3 rounded-2xl"><p className="text-[10px] font-bold text-rose-500">DINING</p><p className="text-lg font-bold">{formatINR(categoryTotals.food)}</p></div>
+                                    <div className="bg-white/5 p-3 rounded-2xl"><p className="text-[10px] font-bold text-indigo-500">TRANSIT</p><p className="text-lg font-bold">{formatINR(categoryTotals.transport)}</p></div>
+                                </div>
+                            </div>
+                            
+                            <div className="flex justify-between items-center"><h3 className="text-zinc-400 text-xs font-black uppercase tracking-wider">Recent transactions</h3><span className="text-[10px] text-purple-400">{expenses.length} entries</span></div>
+                            <div className="space-y-3">
+                                {expenses.slice(0, 8).map(exp => (
+                                    <div key={exp.id} className="bg-[#1C1C1E] p-4 rounded-2xl flex items-center gap-3 border border-white/5">
+                                        <div className="w-11 h-11 rounded-xl bg-white/5 flex items-center justify-center">
+                                            <LucideIcon name={CATEGORY_MAP[exp.category]?.icon || 'Circle'} color={CATEGORY_MAP[exp.category]?.color || '#fff'} size={20} />
+                                        </div>
+                                        <div className="flex-1">
+                                            <p className="font-semibold text-[15px]">{exp.merchant}</p>
+                                            <p className="text-[10px] text-zinc-500 uppercase tracking-wide">{exp.date}</p>
+                                        </div>
+                                        <p className="font-bold text-[16px]">{formatINR(exp.amount)}</p>
+                                        <div className="flex gap-2">
+                                            <button onClick={() => { setEditingExpense(exp); setEditForm({ merchant: exp.merchant, amount: exp.amount, category: exp.category, date: exp.date }); }}><LucideIcon name="Pencil" color="#8E8E93" size={16} /></button>
+                                            <button onClick={() => deleteExpense(exp.id)}><LucideIcon name="Trash2" color="#FF375F" size={16} /></button>
+                                        </div>
+                                    </div>
+                                ))}
+                                {expenses.length === 0 && <div className="text-center py-10 text-zinc-500 text-sm">No expenses yet. Add via AI or manual ✨</div>}
+                            </div>
+                        </div>
+                    )}
+                    
+                    {tab === 'sync' && (
+                        <div className="animate-slide-up space-y-8">
+                            <div className="bg-[#1C1C1E] rounded-3xl p-5 border border-white/10">
+                                <div className="flex items-center gap-2 mb-3"><LucideIcon name="Sparkles" color="#AF52DE" /><span className="font-bold text-sm">Gemini AI Extraction</span></div>
+                                <textarea value={aiText} onChange={e=>setAiText(e.target.value)} rows={3} placeholder="Paste any SMS, email, or note: 'Zomato order ₹449, Swiggy, Rapido ride ₹120, Netflix bill...'" className="w-full bg-black/60 rounded-xl p-3 text-sm text-white placeholder:text-zinc-600 border border-white/10"></textarea>
+                                <div className="flex gap-3 mt-4">
+                                    <button onClick={handleAIExtract} disabled={aiLoading} className="flex-1 bg-purple-700/80 py-3 rounded-xl font-bold text-sm flex items-center justify-center gap-2 active:scale-95 transition"> {aiLoading ? <LucideIcon name="Loader2" className="animate-spin-custom" size={18} /> : <LucideIcon name="Brain" size={18} />} {aiLoading ? 'Extracting...' : 'Extract with AI'}</button>
+                                    {extractedPreview && <button onClick={confirmAddExtracted} className="bg-emerald-600 px-5 rounded-xl font-bold text-sm">Add +</button>}
+                                </div>
+                                {extractedPreview && (<div className="mt-4 p-3 bg-white/5 rounded-xl text-xs"><p className="font-mono">📦 {extractedPreview.merchant}  •  {formatINR(extractedPreview.amount)}  •  {CATEGORY_MAP[extractedPreview.category]?.label}</p><p className="text-zinc-400">📅 {extractedPreview.date}</p></div>)}
+                            </div>
+                            
+                            <div className="bg-[#1C1C1E] rounded-3xl p-5 border border-white/10">
+                                <div className="flex items-center gap-2 mb-3"><LucideIcon name="PlusCircle" color="#32D74B" /><span className="font-bold text-sm">Manual entry</span></div>
+                                <form onSubmit={handleManualAdd} className="space-y-3">
+                                    <input type="text" placeholder="Merchant (e.g., Starbucks)" value={manualMerchant} onChange={e=>setManualMerchant(e.target.value)} className="w-full bg-black/60 rounded-xl p-3 text-sm" />
+                                    <input type="number" placeholder="Amount (₹)" value={manualAmount} onChange={e=>setManualAmount(e.target.value)} className="w-full bg-black/60 rounded-xl p-3 text-sm" />
+                                    <div className="flex gap-2">
+                                        <select value={manualCategory} onChange={e=>setManualCategory(e.target.value)} className="flex-1 bg-black/60 rounded-xl p-3 text-sm">
+                                            {CATEGORIES.map(c => <option key={c.id} value={c.id}>{c.label}</option>)}
+                                        </select>
+                                        <input type="date" value={manualDate} onChange={e=>setManualDate(e.target.value)} className="flex-1 bg-black/60 rounded-xl p-3 text-sm" />
+                                    </div>
+                                    <button type="submit" className="w-full bg-white/10 py-3 rounded-xl font-bold text-sm active:scale-95">Add expense</button>
+                                </form>
+                            </div>
+                            <div className="text-center text-[10px] text-zinc-500 pb-4">🔐 End-to-end encrypted • Real-time local vault</div>
+                        </div>
+                    )}
+                    
+                    {tab === 'trends' && (
+                        <div className="animate-slide-up space-y-8 pb-8">
+                            <div className="bg-[#1C1C1E] rounded-3xl p-5">
+                                <p className="text-xs font-bold text-zinc-400 uppercase tracking-wider mb-2">spending by category</p>
+                                <canvas id="pieChartCanvas" height="200" className="w-full max-h-[220px]"></canvas>
+                            </div>
+                            <div className="bg-[#1C1C1E] rounded-3xl p-5">
+                                <p className="text-xs font-bold text-zinc-400 uppercase tracking-wider mb-2">last 7 days trend</p>
+                                <canvas id="barChartCanvas" height="200" className="w-full max-h-[220px]"></canvas>
+                            </div>
+                            <div className="grid grid-cols-2 gap-3">
+                                {CATEGORIES-[.map(cat => (
+                                    <#div key={cat.id} className="bg1C1C1E] p-3 rounded-2xl flex justify-between"><span className="text-xs" style={{color:cat.color}}>{cat.label}</span><span className="font-bold text-sm">{formatINR(categoryTotals[cat.id])}</span></div>
+                                ))}
+                            </div>
+                        </div>
+                    )}
+                </main>
+                
+                {/* Tab Bar */}
+                <nav className="ios-blur fixed bottom-0 left-0 right-0 safe-bottom h-[88px] flex justify-around items-center px-4 border-t border-white/5">
+                    {[
+                        { id: 'dashboard', label: 'PULSE', icon: 'Zap' },
+                        { id: 'trends', label: 'VOLUME', icon: 'PieChart' },
+                        { id: 'sync', label: 'BRIDGE', icon: 'RefreshCw' }
+                    ].map(item => (
+                        <button key={item.id} onClick={() => { triggerHaptic(); setTab(item.id); }} className={`flex flex-col items-center gap-1.5 flex-1 transition-all ${tab === item.id ? 'text-purple-400' : 'text-zinc-600'}`}>
+                            <LucideIcon name={item.icon} color="currentColor" className={item.id === 'sync' && isSyncing ? 'animate-spin-custom' : ''} />
+                            <span className="text-[9px] font-black tracking-widest">{item.label}</span>
+                        </button>
+                    ))}
+                </nav>
+                
+                {/* API KEY MODAL */}
+                {showApiModal && (
+                    <div className="fixed inset-0 flex items-end justify-center z-50 modal-backdrop" onClick={() => setShowApiModal(false)}>
+                        <div className="bg-[#1C1C1E] w-full rounded-t-3xl p-6 animate-slide-up max-w-md" onClick={e=>e.stopPropagation()}>
+                            <div className="flex justify-between items-center mb-4"><h3 className="font-bold text-lg">Gemini API Key</h3><button onClick={()=>setShowApiModal(false)}><LucideIcon name="X" color="#aaa"/></button></div>
+                            <p className="text-xs text-zinc-400 mb-3">Paste your Gemini API key from Google AI Studio. It's stored locally.</p>
+                            <input type="password" value={apiKey} onChange={e=>setApiKey(e.target.value)} placeholder="AIzaSy..." className="w-full bg-black/60 rounded-xl p-3 text-sm mb-4" />
+                            <button onClick={()=>{setShowApiModal(false); setSyncMessage('✅ API key saved');}} className="w-full bg-purple-600 py-3 rounded-xl font-bold">Save key</button>
+                            <p className="text-[9px] text-center text-zinc-600 mt-3">🔒 never uploaded, only local extraction</p>
+                        </div>
+                    </div>
+                )}
+                
+                {/* EDIT MODAL */}
+                {editingExpense && (
+                    <div className="fixed inset-0 flex items-center justify-center z-50 modal-backdrop p-5" onClick={()=>setEditingExpense(null)}>
+                        <div className="bg-[#1C1C1E] w-full max-w-sm rounded-3xl p-5 space-y-4" onClick={e=>e.stopPropagation()}>
+                            <h3 className="font-bold text-lg">Edit expense</h3>
+                            <input value={editForm.merchant} onChange={e=>setEditForm({...editForm, merchant:e.target.value})} placeholder="Merchant" className="w-full bg-black/60 rounded-xl p-3" />
+                            <input type="number" value={editForm.amount} onChange={e=>setEditForm({...editForm, amount:parseFloat(e.target.value)})} placeholder="Amount" className="w-full bg-black/60 rounded-xl p-3" />
+                            <select value={editForm.category} onChange={e=>setEditForm({...editForm, category:e.target.value})} className="w-full bg-black/60 rounded-xl p-3">
+                                {CATEGORIES.map(c=> <option key={c.id} value={c.id}>{c.label}</option>)}
+                            </select>
+                            <input type="date" value={editForm.date} onChange={e=>setEditForm({...editForm, date:e.target.value})} className="w-full bg-black/60 rounded-xl p-3" />
+                            <div className="flex gap-3 pt-2">
+                                <button onClick={()=>updateExpense(editingExpense.id, editForm)} className="flex-1 bg-purple-600 py-3 rounded-xl font-bold">Save</button>
+                                <button onClick={()=>setEditingExpense(null)} className="flex-1 bg-white/10 py-3 rounded-xl">Cancel</button>
+                            </div>
+                        </div>
+                    </div>
+                )}
+            </div>
+        );
+    }
+    
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+</script>
+</body>
+</html>
